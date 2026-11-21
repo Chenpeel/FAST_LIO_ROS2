@@ -1107,11 +1107,44 @@ private:
             t5 = omp_get_wtime();
             
             /******* Publish points *******/
+            const double pub_world_start = omp_get_wtime();
             if (path_en)                         publish_path(pubPath_);
             if (scan_pub_en)      publish_frame_world(pubLaserCloudFull_);
+            const double pub_world_end = omp_get_wtime();
+            const double pub_body_start = omp_get_wtime();
             if (scan_pub_en && scan_body_pub_en) publish_frame_body(pubLaserCloudFull_body_);
+            const double pub_body_end = omp_get_wtime();
             if (effect_pub_en) publish_effect_world(pubLaserCloudEffect_);
             // if (map_pub_en) publish_map(pubLaserCloudMap_);
+
+            // 只读节流诊断: 不改变队列、时间戳或发布行为; 仅在持有 try_lock
+            // 时读取长度/边界, 观察 LIO 输入队列与发布阻塞.
+            static uint64_t fastlio_diag_counter = 0;
+            if (++fastlio_diag_counter % 50 == 0) {
+                size_t lidar_q = 0, imu_q = 0;
+                double oldest = 0.0, newest = 0.0;
+                bool queue_locked = !mtx_buffer.try_lock();
+                if (!queue_locked) {
+                    lidar_q = lidar_buffer.size();
+                    imu_q = imu_buffer.size();
+                    if (!time_buffer.empty()) {
+                        oldest = time_buffer.front();
+                        newest = time_buffer.back();
+                    }
+                    mtx_buffer.unlock();
+                }
+                RCLCPP_WARN_THROTTLE(
+                    this->get_logger(), *this->get_clock(), 3000,
+                    "FASTLIO_DIAG lidar_q=%zu imu_q=%zu time_oldest=%.6f time_newest=%.6f "
+                    "lidar_beg=%.6f lidar_end=%.6f locked=%d proc_ms=%.3f "
+                    "world_pub_ms=%.3f body_pub_ms=%.3f",
+                    lidar_q, imu_q, oldest, newest,
+                    Measures.lidar_beg_time, Measures.lidar_end_time,
+                    queue_locked ? 1 : 0,
+                    (t5 - t0) * 1.0e3,
+                    (pub_world_end - pub_world_start) * 1.0e3,
+                    (pub_body_end - pub_body_start) * 1.0e3);
+            }
 
             /*** Debug variables ***/
             if (runtime_pos_log)
