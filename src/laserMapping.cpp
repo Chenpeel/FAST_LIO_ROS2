@@ -42,6 +42,7 @@
 #include <stdexcept>
 #include <csignal>
 #include <chrono>
+#include <utility>
 #include <unistd.h>
 #include <Python.h>
 #include <so3_math.h>
@@ -64,7 +65,14 @@
 #include <geometry_msgs/msg/vector3.hpp>
 #include <livox_ros_driver2/msg/custom_msg.hpp>
 #include "preprocess.h"
+#include "timing_diagnostics.hpp"
 #include <ikd-Tree/ikd_Tree.h>
+
+// 诊断窗口使用单调时钟, 不因ROS时间调整改变日志频率或改写传感器源戳.
+const auto diagnostic_steady_seconds = []() noexcept {
+    return std::chrono::duration<double>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+};
 
 #define INIT_TIME           (0.1)
 #define LASER_POINT_COV     (0.001)
@@ -953,13 +961,41 @@ public:
         /*** ROS subscribe initialization ***/
         if (p_pre->lidar_type == AVIA)
         {
-            sub_pcl_livox_ = this->create_subscription<livox_ros_driver2::msg::CustomMsg>(lid_topic, 20, livox_pcl_cbk);
+            sub_pcl_livox_ = this->create_subscription<livox_ros_driver2::msg::CustomMsg>(
+                lid_topic, 20, [this](livox_ros_driver2::msg::CustomMsg::UniquePtr msg) {
+                    const double started = diagnostic_steady_seconds();
+                    const double received = this->get_clock()->now().seconds();
+                    const double source = get_time_sec(msg->header.stamp);
+                    livox_pcl_cbk(std::move(msg));
+                    timing_diagnostics_.observe_input(fast_lio::TimingInput::Lidar,
+                        source, received, started,
+                        (diagnostic_steady_seconds() - started) * 1000.0);
+                });
         }
         else
         {
-            sub_pcl_pc_ = this->create_subscription<sensor_msgs::msg::PointCloud2>(lid_topic, rclcpp::SensorDataQoS(), standard_pcl_cbk);
+            sub_pcl_pc_ = this->create_subscription<sensor_msgs::msg::PointCloud2>(
+                lid_topic, rclcpp::SensorDataQoS(),
+                [this](sensor_msgs::msg::PointCloud2::UniquePtr msg) {
+                    const double started = diagnostic_steady_seconds();
+                    const double received = this->get_clock()->now().seconds();
+                    const double source = get_time_sec(msg->header.stamp);
+                    standard_pcl_cbk(std::move(msg));
+                    timing_diagnostics_.observe_input(fast_lio::TimingInput::Lidar,
+                        source, received, started,
+                        (diagnostic_steady_seconds() - started) * 1000.0);
+                });
         }
-        sub_imu_ = this->create_subscription<sensor_msgs::msg::Imu>(imu_topic, 10, imu_cbk);
+        sub_imu_ = this->create_subscription<sensor_msgs::msg::Imu>(
+            imu_topic, 10, [this](sensor_msgs::msg::Imu::UniquePtr msg) {
+                const double started = diagnostic_steady_seconds();
+                const double received = this->get_clock()->now().seconds();
+                const double source = get_time_sec(msg->header.stamp);
+                imu_cbk(std::move(msg));
+                timing_diagnostics_.observe_input(fast_lio::TimingInput::Imu,
+                    source, received, started,
+                    (diagnostic_steady_seconds() - started) * 1000.0);
+            });
         pubLaserCloudFull_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("/cloud_registered", 20);
         pubLaserCloudFull_body_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("/cloud_registered_body", 20);
         pubLaserCloudEffect_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("/cloud_effected", 20);
@@ -988,9 +1024,68 @@ public:
     }
 
 private:
+    // 保持原同步函数及其队列操作不变, 只观察false来自哪个原有等待分支.
+    bool synchronize_for_diagnostics(MeasureGroup &measures)
+    {
+        const bool ready = sync_packages(measures);
+        const auto state = ready ? fast_lio::SyncWait::Ready :
+            lidar_buffer.empty() ? fast_lio::SyncWait::NoLidar :
+            imu_buffer.empty() ? fast_lio::SyncWait::NoImu : fast_lio::SyncWait::ImuBehind;
+        timing_diagnostics_.observe_sync(state);
+        return ready;
+    }
+
     void timer_callback()
     {
-        if(sync_packages(Measures))
+        const double started = diagnostic_steady_seconds();
+        timing_diagnostics_.begin_tick(started);
+        process_timer_callback();
+        const double finished = diagnostic_steady_seconds();
+        if (!timing_diagnostics_.finish_tick(started, finished)) return;
+
+        // 单线程默认回调组内读取快照, 不另建线程或与业务队列争锁.
+        const auto window = timing_diagnostics_.snapshot_and_reset(finished);
+        const double imu_front = imu_buffer.empty() ? NAN :
+            get_time_sec(imu_buffer.front()->header.stamp);
+        const double imu_back = imu_buffer.empty() ? NAN :
+            get_time_sec(imu_buffer.back()->header.stamp);
+        const double oldest = time_buffer.empty() ? NAN : time_buffer.front();
+        const double newest = time_buffer.empty() ? NAN : time_buffer.back();
+        const double now = this->get_clock()->now().seconds();
+        RCLCPP_WARN(this->get_logger(),
+            "FASTLIO_TIMING window_sec=%.3f ticks=%llu sync=%s ready=%llu "
+            "no_lidar=%llu no_imu=%llu wait_imu=%llu lidar_q=%zu imu_q=%zu "
+            "oldest=%.6f newest=%.6f scan_end=%.6f pushed=%d "
+            "imu_processed=%.6f imu_front=%.6f imu_back=%.6f "
+            "imu_cb=%llu imu_source=%.6f imu_receive=%.6f imu_step=%.6f "
+            "imu_age=%.6f imu_rx_age=%.6f imu_age_max=%.6f imu_gap_ms=%.3f imu_cb_ms=%.3f "
+            "lidar_cb=%llu lidar_source=%.6f lidar_receive=%.6f lidar_step=%.6f "
+            "lidar_age=%.6f lidar_age_max=%.6f lidar_gap_ms=%.3f lidar_cb_ms=%.3f "
+            "timer_gap_ms=%.3f timer_ms=%.3f proc_ms_max=%.3f "
+            "world_pub_ms_max=%.3f body_pub_ms_max=%.3f",
+            window.duration_sec, static_cast<unsigned long long>(window.ticks),
+            fast_lio::sync_wait_name(window.last_sync),
+            static_cast<unsigned long long>(window.sync_ready),
+            static_cast<unsigned long long>(window.no_lidar),
+            static_cast<unsigned long long>(window.no_imu),
+            static_cast<unsigned long long>(window.wait_imu),
+            lidar_buffer.size(), imu_buffer.size(), oldest, newest, lidar_end_time,
+            lidar_pushed ? 1 : 0, last_timestamp_imu, imu_front, imu_back,
+            static_cast<unsigned long long>(window.imu.samples), window.imu.last_source_sec,
+            window.imu.last_receive_ros_sec, window.imu.last_source_step_sec,
+            now - window.imu.last_source_sec, now - window.imu.last_receive_ros_sec,
+            window.imu.max_source_age_sec, window.imu.max_gap_ms, window.imu.max_callback_ms,
+            static_cast<unsigned long long>(window.lidar.samples), window.lidar.last_source_sec,
+            window.lidar.last_receive_ros_sec, window.lidar.last_source_step_sec,
+            now - window.lidar.last_source_sec, window.lidar.max_source_age_sec,
+            window.lidar.max_gap_ms, window.lidar.max_callback_ms,
+            window.max_timer_gap_ms, window.max_timer_ms, window.max_processing_ms,
+            window.max_world_publish_ms, window.max_body_publish_ms);
+    }
+
+    void process_timer_callback()
+    {
+        if(synchronize_for_diagnostics(Measures))
         {
             if (flg_first_scan)
             {
@@ -1114,6 +1209,10 @@ private:
             const double pub_body_start = omp_get_wtime();
             if (scan_pub_en && scan_body_pub_en) publish_frame_body(pubLaserCloudFull_body_);
             const double pub_body_end = omp_get_wtime();
+            timing_diagnostics_.observe_processing(
+                (t5 - t0) * 1000.0,
+                (pub_world_end - pub_world_start) * 1000.0,
+                (pub_body_end - pub_body_start) * 1000.0);
             if (effect_pub_en) publish_effect_world(pubLaserCloudEffect_);
             // if (map_pub_en) publish_map(pubLaserCloudMap_);
 
@@ -1205,6 +1304,7 @@ private:
     }
 
 private:
+    fast_lio::TimingDiagnostics timing_diagnostics_;
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pubLaserCloudFull_;
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pubLaserCloudFull_body_;
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pubLaserCloudEffect_;

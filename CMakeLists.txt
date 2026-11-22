@@ -86,7 +86,8 @@ rosidl_generate_interfaces(${PROJECT_NAME}
 )
 ament_export_dependencies(rosidl_default_runtime)
 
-add_executable(fastlio_mapping src/laserMapping.cpp include/ikd-Tree/ikd_Tree.cpp src/preprocess.cpp)
+add_executable(fastlio_mapping src/laserMapping.cpp include/ikd-Tree/ikd_Tree.cpp src/preprocess.cpp
+  src/timing_diagnostics.cpp)
 target_include_directories(fastlio_mapping PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>
@@ -108,6 +109,14 @@ else()
 endif()
 
 ament_target_dependencies(fastlio_mapping ${dependencies})
+
+# 纯标量诊断回归不启动ROS或依赖传感器, Release下仍显式检查失败.
+if(BUILD_TESTING)
+  enable_testing()
+  add_executable(timing_diagnostics_test test/timing_diagnostics_test.cpp src/timing_diagnostics.cpp)
+  target_include_directories(timing_diagnostics_test PRIVATE include)
+  add_test(NAME timing_diagnostics_test COMMAND timing_diagnostics_test)
+endif()
 
 # ---------------- Install --------------- #
 install(TARGETS fastlio_mapping

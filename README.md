@@ -8,6 +8,29 @@
 - 调用 `map_save` 前启用 `publish.map_en` 并采集点云. 空地图或写入失败返回 `success=false`, 不报告虚假保存成功.
 - 每次采集使用独立输出目录, 避免覆盖旧结果. 本分支未改变 LiDAR-IMU 外参和输入话题语义.
 
+## 回调时序诊断
+
+- 使用 `FASTLIO_TIMING` 日志观察本进程的真实输入回调、扫描同步和完整timer耗时.
+  每1s单调时钟窗口最多输出1条, 保留窗口内全部回调的次数与最大值,
+  不以既有每50帧 `FASTLIO_DIAG` 抽样代替瞬时阻塞证据.
+- 核对 `imu_source/imu_receive/imu_age_max/imu_gap_ms/imu_cb_ms` 和对应 `lidar_*`:
+  source保留原始header源戳, receive是本callback入口ROS时刻, gap和耗时使用单调时钟.
+  LiDAR源戳可能为扫描起点, 必须结合扫描时长判断, 不把约一帧时长当作积压.
+  `imu_processed` 是既有零偏移/时间偏移处理后的最新入队IMU戳,
+  `imu_front/imu_back/scan_end` 仅是当前队列快照, 不重盖为当前时间.
+- 核对 `no_lidar/no_imu/wait_imu/ready` 及 `timer_gap_ms/timer_ms`:
+  原同步函数返回false且LiDAR、IMU队列均非空时记为wait_imu;
+  `proc_ms_max/world_pub_ms_max/body_pub_ms_max` 累计全部成功帧, world桶包含path发布.
+  无当前窗口输入的最大源龄为 `nan`, 最新来源字段仍保留旧值, 不伪造新鲜零龄.
+- 保持原输入QoS、单线程默认回调组、sync_packages、业务队列、扫描/IMU时间戳、
+  估计器和发布顺序不变. 统计器只聚合标量, 不输出控制决策, 不清空或追赶队列.
+  日志本身也有开销, 不宣称零扰动或凭一份峰值就证明DDS内部根因.
+- 仅在源码和全部实际子模块已提交干净、并获测试授权后运行:
+  `colcon build --packages-select fast_lio --cmake-args -DBUILD_TESTING=ON`,
+  然后 `colcon test --packages-select fast_lio --ctest-args -R timing_diagnostics_test`.
+  回归检查最大值、窗口重置、跨窗间隔、原始戳回拨和无输入标记, 不启动机器人.
+  本次新增诊断在提交前只做静态检查, 回归/构建及真实运行结果以工作流回执为准.
+
 ## Related Works and Extended Application
 
 **SLAM:**
