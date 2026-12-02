@@ -987,7 +987,7 @@ public:
                 });
         }
         sub_imu_ = this->create_subscription<sensor_msgs::msg::Imu>(
-            imu_topic, 10, [this](sensor_msgs::msg::Imu::UniquePtr msg) {
+            imu_topic, rclcpp::QoS(rclcpp::KeepLast(100)).best_effort(), [this](sensor_msgs::msg::Imu::UniquePtr msg) {
                 const double started = diagnostic_steady_seconds();
                 const double received = this->get_clock()->now().seconds();
                 const double source = get_time_sec(msg->header.stamp);
